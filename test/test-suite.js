@@ -3525,6 +3525,205 @@
     });
 
     QUnit.test(
+      'template scrub covers text reparsed out of captions after a parse-time patch',
+      (assert) => {
+        // Declarative partial updates expand <template for> while the HTML
+        // parser runs. A marker inside a <caption> lets the patch insert
+        // captions/table structure there, a shape the parser repairs by
+        // closing the caption and foster-parenting text on the next parse.
+        const payload = "Object.constructor('window.__pwn=1')()";
+        const dirty =
+          '{<table><caption><?marker name="a"></caption></table>' +
+          '<template for="a"><caption>q</caption>{' +
+          payload +
+          '}<caption>r</caption>}</template>';
+        const config = { SAFE_FOR_TEMPLATES: true };
+        const marker = /\{\{|\}\}|\$\{|<%|%>/;
+        const reparseText = (html) => {
+          const div = document.createElement('div');
+          div.innerHTML = html;
+          return div.textContent;
+        };
+        const reparseBodyText = (html) =>
+          new window.DOMParser().parseFromString(html, 'text/html').body
+            .textContent;
+        const live = '{{' + payload + '}}';
+
+        const clean = DOMPurify.sanitize(dirty, config);
+        assert.notOk(marker.test(clean), `no markers in output: ${clean}`);
+        assert.notOk(
+          reparseText(clean).includes(live),
+          `no reassembled expression: ${reparseText(clean)}`
+        );
+
+        const dom = DOMPurify.sanitize(dirty, {
+          ...config,
+          RETURN_DOM: true,
+        });
+        assert.notOk(
+          reparseText(dom.innerHTML).includes(live),
+          `no reassembled expression in RETURN_DOM: ${dom.innerHTML}`
+        );
+
+        const fragment = DOMPurify.sanitize(dirty, {
+          ...config,
+          RETURN_DOM_FRAGMENT: true,
+        });
+        const holder = document.createElement('div');
+        holder.appendChild(fragment);
+        assert.notOk(
+          reparseText(holder.innerHTML).includes(live),
+          `no reassembled expression in fragment: ${holder.innerHTML}`
+        );
+
+        const whole = DOMPurify.sanitize(dirty, {
+          ...config,
+          WHOLE_DOCUMENT: true,
+        });
+        assert.notOk(
+          marker.test(whole),
+          `no markers in whole document output: ${whole}`
+        );
+        assert.notOk(
+          reparseBodyText(whole).includes(live),
+          `no reassembled expression in WHOLE_DOCUMENT: ${whole}`
+        );
+
+        const parsed = new window.DOMParser().parseFromString(
+          dirty,
+          'text/html'
+        ).body;
+        const fromNode = DOMPurify.sanitize(parsed, config);
+        assert.notOk(
+          reparseText(fromNode).includes(live),
+          `no reassembled expression from node input: ${fromNode}`
+        );
+
+        const root = document.createElement('div');
+        root.innerHTML = dirty;
+        DOMPurify.sanitize(root, { ...config, IN_PLACE: true });
+        assert.notOk(
+          reparseText(root.innerHTML).includes(live),
+          `no reassembled expression in IN_PLACE: ${root.innerHTML}`
+        );
+      }
+    );
+
+    QUnit.test(
+      'template scrub covers text a reparse moves out of nested table parts',
+      (assert) => {
+        // A tree built (or patched) after the parse can nest a table part in
+        // a caption or cell. A reparse closes that caption / cell and
+        // foster-parents the text that follows it in front of the table,
+        // joining fragments that were never neighbours.
+        const config = { SAFE_FOR_TEMPLATES: true };
+        const marker = /\{\{|\}\}|\$\{|<%|%>/;
+        const reparseText = (html) => {
+          const div = document.createElement('div');
+          div.innerHTML = html;
+          return div.textContent;
+        };
+
+        /* before + <table>[<wrapper>]<outer>
+             <inner>q</inner> middle <inner>r</inner> after
+           </outer>[</wrapper>]</table> */
+        const build = (outer, inner, before, middle, after) => {
+          const root = document.createElement('div');
+          root.appendChild(document.createTextNode(before));
+          const table = root.appendChild(document.createElement('table'));
+          let holder = table;
+          if (outer !== 'caption') {
+            const tbody = holder.appendChild(document.createElement('tbody'));
+            holder = tbody.appendChild(document.createElement('tr'));
+          }
+
+          const cell = holder.appendChild(document.createElement(outer));
+          const part = (text) => {
+            const el = document.createElement(inner);
+            el.textContent = text;
+            return el;
+          };
+
+          cell.appendChild(part('q'));
+          cell.appendChild(document.createTextNode(middle));
+          cell.appendChild(part('r'));
+          if (after) {
+            cell.appendChild(document.createTextNode(after));
+          }
+
+          return root;
+        };
+
+        const shapes = [
+          ['caption', 'caption'],
+          ['td', 'td'],
+          ['th', 'th'],
+          ['td', 'caption'],
+          ['th', 'caption'],
+        ];
+        const markers = [
+          ['{', '{x}', '}'],
+          ['$', '{x}', ''],
+          ['<', '%x%', '>'],
+        ];
+
+        shapes.forEach(([outer, inner]) => {
+          markers.forEach(([before, middle, after]) => {
+            const label = `${outer} > ${inner} with ${before}${middle}${after}`;
+
+            const clean = DOMPurify.sanitize(
+              build(outer, inner, before, middle, after),
+              config
+            );
+            const text = reparseText(clean);
+            assert.notOk(marker.test(text), `node input, ${label}: ${clean}`);
+            assert.ok(
+              text.includes('q') && text.includes('r'),
+              `node input keeps content, ${label}: ${clean}`
+            );
+
+            const dom = DOMPurify.sanitize(
+              build(outer, inner, before, middle, after),
+              { ...config, RETURN_DOM: true }
+            );
+            assert.notOk(
+              marker.test(reparseText(dom.innerHTML)),
+              `RETURN_DOM, ${label}: ${dom.innerHTML}`
+            );
+
+            const root = build(outer, inner, before, middle, after);
+            DOMPurify.sanitize(root, { ...config, IN_PLACE: true });
+            assert.notOk(
+              marker.test(reparseText(root.innerHTML)),
+              `IN_PLACE, ${label}: ${root.innerHTML}`
+            );
+          });
+        });
+      }
+    );
+
+    QUnit.test(
+      'template scrub keeps marker-like text when no table part is nested',
+      (assert) => {
+        const config = { SAFE_FOR_TEMPLATES: true };
+        assert.equal(
+          DOMPurify.sanitize(
+            '{<table><caption>q</caption><tbody><tr><td>{x}</td></tr></tbody></table>',
+            config
+          ),
+          '{<table><caption>q</caption><tbody><tr><td>{x}</td></tr></tbody></table>'
+        );
+        assert.equal(
+          DOMPurify.sanitize(
+            '<table><tbody><tr><td><table><tbody><tr><td>a{</td></tr></tbody></table>c<b>{x}</b></td></tr></tbody></table>',
+            config
+          ),
+          '<table><tbody><tr><td><table><tbody><tr><td>a{</td></tr></tbody></table>c<b>{x}</b></td></tr></tbody></table>'
+        );
+      }
+    );
+
+    QUnit.test(
       'template scrub covers markers split across kept elements',
       (assert) => {
         const config = { SAFE_FOR_TEMPLATES: true };
